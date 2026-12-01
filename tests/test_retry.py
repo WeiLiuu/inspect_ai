@@ -22,6 +22,7 @@ from inspect_ai import (
 )
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
+    EvalLog,
     ProvenanceData,
     invalidate_samples,
     list_eval_logs,
@@ -1068,6 +1069,155 @@ def test_read_eval_log_samples_after_retry_changes_id_type(
 
     samples = list(read_eval_log_samples(retried.location))
     assert [(sample.id, sample.epoch) for sample in samples] == [(1, 1)]
+
+
+@solver
+def _fail_low_ids_solver():
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("SHUFFLE_RETRY_FAIL") and int(state.sample_id) <= 10:
+            raise RuntimeError("failed")
+        return state
+
+    return solve
+
+
+@task
+def shuffle_retry_task() -> Task:
+    return Task(
+        dataset=[Sample(id=id, input=str(id)) for id in range(1, 21)],
+        solver=_fail_low_ids_solver(),
+    )
+
+
+@pytest.mark.parametrize(
+    "sample_shuffle,limit,epochs",
+    [(True, 11, 1), (True, (4, 15), 2), (7, 11, 1), (None, 11, 1)],
+)
+def test_eval_retry_reruns_the_logged_selection(
+    sample_shuffle: bool | int | None,
+    limit: int | tuple[int, int],
+    epochs: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # ids 1-10 fail on the first run, so any 11 of the 20 samples include
+    # both failed and completed ones
+    monkeypatch.setenv("SHUFFLE_RETRY_FAIL", "1")
+    log = eval(
+        shuffle_retry_task(),
+        model="mockllm/model",
+        sample_shuffle=sample_shuffle,
+        limit=limit,
+        epochs=epochs,
+        fail_on_error=False,
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.samples is not None
+    failed = {sample.id for sample in log.samples if sample.error}
+    completed = {
+        (sample.id, sample.epoch): sample.uuid
+        for sample in log.samples
+        if not sample.error
+    }
+    assert failed and completed
+
+    monkeypatch.delenv("SHUFFLE_RETRY_FAIL")
+    retried = eval_retry(log, log_dir=str(tmp_path))[0]
+
+    assert retried.status == "success"
+    assert retried.eval.dataset.sample_ids == log.eval.dataset.sample_ids
+    assert retried.samples is not None
+    assert {(sample.id, sample.epoch) for sample in retried.samples} == {
+        (sample.id, sample.epoch) for sample in log.samples
+    }
+    assert all(sample.error is None for sample in retried.samples)
+    reused = {
+        (sample.id, sample.epoch): sample.uuid
+        for sample in retried.samples
+        if (sample.id, sample.epoch) in completed
+    }
+    assert reused == completed
+
+
+def test_eval_retry_unseeded_shuffle_log_without_sample_ids(tmp_path: Path) -> None:
+    # a log that doesn't record its sample ids can't say which samples were
+    # selected, so the retry draws a new subset of the same size
+    log = eval(
+        shuffle_retry_task(),
+        model="mockllm/model",
+        sample_shuffle=True,
+        limit=11,
+        log_dir=str(tmp_path),
+    )[0]
+    log.eval.dataset.sample_ids = None
+    write_eval_log(log)
+
+    retried = eval_retry(log.location, log_dir=str(tmp_path))[0]
+    assert retried.status == "success"
+    assert len(retried.eval.dataset.sample_ids or []) == 11
+
+
+def _resolve_shuffled_retries(task: Task, logs: list[EvalLog]) -> list[Task]:
+    from inspect_ai._eval.loader import resolve_previous_tasks
+    from inspect_ai._eval.task import PreviousTask
+
+    task.dataset.shuffle()
+    previous = [
+        PreviousTask(
+            id=log.eval.task_id,
+            task=task,
+            task_args={},
+            model=None,
+            model_roles=None,
+            sandbox=None,
+            log=log,
+            log_info=None,
+        )
+        for log in logs
+    ]
+    resolved = resolve_previous_tasks(previous, True, get_model("mockllm/model"), None)
+    return [resolved_task.task for resolved_task in resolved]
+
+
+def test_eval_retry_selection_leaves_a_shared_task_alone(tmp_path: Path) -> None:
+    # an eval set can share one Task between models whose logs selected
+    # different samples; each retry runs its own log's selection
+    first = eval(
+        shuffle_retry_task(),
+        model="mockllm/model",
+        sample_shuffle=True,
+        limit=11,
+        log_dir=str(tmp_path),
+    )[0]
+    first.eval.dataset.sample_ids = list(range(1, 12))
+    second = first.model_copy(deep=True)
+    second.eval.dataset.sample_ids = list(range(20, 9, -1))
+
+    shared = shuffle_retry_task()
+    tasks = _resolve_shuffled_retries(shared, [first, second])
+
+    assert [sample.id for sample in tasks[0].dataset[:11]] == list(range(1, 12))
+    assert [sample.id for sample in tasks[1].dataset[:11]] == list(range(20, 9, -1))
+    assert len(shared.dataset) == 20
+
+
+def test_eval_retry_selection_warns_when_logged_samples_are_gone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log = eval(
+        shuffle_retry_task(),
+        model="mockllm/model",
+        sample_shuffle=True,
+        limit=11,
+        log_dir=str(tmp_path),
+    )[0]
+    log.eval.dataset.sample_ids = [*range(1, 11), 99]
+
+    with caplog.at_level(logging.WARNING):
+        [task] = _resolve_shuffled_retries(shuffle_retry_task(), [log])
+
+    assert "1 of the 11 samples its log selected are no longer" in caplog.text
+    assert [sample.id for sample in task.dataset[:10]] == list(range(1, 11))
 
 
 @pytest.fixture

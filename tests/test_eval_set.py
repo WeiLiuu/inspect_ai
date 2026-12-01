@@ -3512,6 +3512,64 @@ def test_eval_set_unseeded_shuffle_kept_across_sibling_retry(tmp_path: Path) -> 
     assert len(shuffled_calls) == 5
 
 
+@pytest.mark.parametrize("sample_shuffle", [True, 42])
+def test_eval_set_shuffled_rerun_retries_logged_selection(
+    tmp_path: Path, sample_shuffle: bool | int
+) -> None:
+    """Rerunning a failed shuffled task retries the samples its log selected."""
+    calls: list[str | int] = []
+    fail = True
+
+    @solver
+    def fail_low_ids() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            calls.append(state.sample_id)
+            if fail and int(str(state.sample_id)[1:]) <= 10:
+                raise RuntimeError("planned failure")
+            state.output = ModelOutput.from_content("mockllm/model", "ok")
+            return state
+
+        return solve
+
+    @task
+    def shuffled_selection() -> Task:
+        return Task(
+            dataset=[Sample(id=f"s{i}", input="x", target="ok") for i in range(1, 21)],
+            solver=fail_low_ids(),
+            scorer=exact(),
+        )
+
+    # s1-s10 fail on the first run, so any 11 of the 20 samples include both
+    # failed and completed ones; the task still runs them all before failing
+    args: dict[str, Any] = dict(
+        log_dir=str(tmp_path / "logs"),
+        model="mockllm/model",
+        sample_shuffle=sample_shuffle,
+        limit=11,
+        continue_on_fail=True,
+        retry_attempts=0,
+    )
+    success, [first] = eval_set(shuffled_selection, **args)
+    assert not success
+    first = read_eval_log(first.location)
+    assert first.status == "error" and first.samples is not None
+    failed = {sample.id for sample in first.samples if sample.error}
+    completed = {sample.id: sample.uuid for sample in first.samples if not sample.error}
+    assert failed and completed
+
+    fail = False
+    calls.clear()
+    success, [second] = eval_set(shuffled_selection, **args)
+    assert success
+    second = read_eval_log(second.location)
+    assert second.eval.dataset.sample_ids == first.eval.dataset.sample_ids
+    assert sorted(calls) == sorted(failed)
+    assert second.samples is not None
+    assert {
+        sample.id: sample.uuid for sample in second.samples if sample.id in completed
+    } == completed
+
+
 def test_eval_set_bundle_when_all_complete(tmp_path: Path) -> None:
     """Test that bundle is created even when all logs are already complete."""
     task1 = hello_world()

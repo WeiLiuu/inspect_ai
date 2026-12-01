@@ -29,6 +29,7 @@ from inspect_ai._util.registry import (
 from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.agent._agent import Agent
 from inspect_ai.agent._as_solver import as_solver
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.model import Model
 from inspect_ai.scorer._metric import Metric, MetricSpec, metric_create
@@ -369,6 +370,7 @@ def resolve_previous_task(
         copy.deepcopy(prior_stats.role_usage) if prior_stats.role_usage else None
     )
 
+    loaded_task = _retain_shuffled_selection(loaded_task, previous_task.log)
     _retain_untrusted_content(loaded_task, previous_task.log)
 
     return ResolvedTask(
@@ -416,6 +418,58 @@ def _retain_untrusted_content(task: Task, previous_log: EvalLog) -> None:
         task.viewer = ViewerConfig(trust_content=False)
     elif task.viewer.trust_content is not False:
         task.viewer = task.viewer.model_copy(update={"trust_content": False})
+
+
+def _retain_shuffled_selection(task: Task, previous_log: EvalLog) -> Task:
+    """Keep the samples a previous `sample_shuffle=True` run selected.
+
+    The log records no seed for an unseeded shuffle, so the retry's shuffle
+    draws a new order and `limit` would select different samples. Move the
+    samples the log recorded to the positions its `limit` selected; the other
+    samples keep the new order. A log without sample ids keeps the new order.
+    The reorder works on a copy of the task and its dataset, since an eval set
+    can share one task between models whose logs selected different samples.
+    """
+    config = previous_log.eval.config
+    previous_ids = previous_log.eval.dataset.sample_ids
+    if (
+        config.sample_shuffle is not True
+        or config.limit is None
+        or not previous_ids
+        or not task.dataset.shuffled
+        or any(sample.id is None for sample in task.dataset)
+    ):
+        return task
+
+    selected = {str(id): index for index, id in enumerate(previous_ids)}
+    start = config.limit[0] if isinstance(config.limit, tuple) else 0
+    unselected = [str(s.id) for s in task.dataset if str(s.id) not in selected]
+    before = set(unselected[:start])
+
+    missing = len(selected) - (len(task.dataset) - len(unselected))
+    if missing > 0:
+        logger.warning(
+            f"Retrying task '{task.name}': {missing} of the {len(selected)} samples "
+            "its log selected are no longer in the dataset, so the retry runs the "
+            "rest of them and fills the limit from a new shuffle."
+        )
+    elif len(before) < start:
+        logger.warning(
+            f"Retrying task '{task.name}': the dataset has fewer than {start} "
+            "samples outside the log's selection, so the limit no longer covers "
+            "all of the samples the log selected."
+        )
+
+    def position(sample: Sample) -> tuple[int, int]:
+        sample_id = str(sample.id)
+        if sample_id in selected:
+            return (1, selected[sample_id])
+        return (0, 0) if sample_id in before else (2, 0)
+
+    task = copy.copy(task)
+    task.dataset = task.dataset[:]
+    task.dataset.sort(key=position)
+    return task
 
 
 def resolve_task_args(task: Task) -> dict[str, Any]:
