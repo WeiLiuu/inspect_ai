@@ -14,6 +14,14 @@ from ._task_state import Choices, TaskState
 
 logger = logging.getLogger(__name__)
 
+SELECTED_CHOICES = "multiple_choice:selected"
+"""Sample store key for the letters of the choices the solver selected.
+
+The letters follow the sample's choice order, before any shuffle by the solver.
+The log keeps choices as text only, so the `choice` scorer reads this when it
+scores a sample rebuilt from a log.
+"""
+
 SINGLE_ANSWER_TEMPLATE = r"""
 Answer the following multiple choice question. The entire content of your response should be of the following format: 'ANSWER: $LETTER' (without quotes) where LETTER is one of {letters}.
 
@@ -362,6 +370,14 @@ def multiple_choice(
             set_choices_based_on_generated_response(
                 state=state,
                 answers=answers,
+            )
+            state.store.set(
+                SELECTED_CHOICES,
+                [
+                    answer_character(choice.original_position)
+                    for choice in unshuffle_choices(state.choices)
+                    if choice.correct is True
+                ],
             )
             if shuffle:
                 pretend_we_didnt_shuffle(

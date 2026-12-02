@@ -1,13 +1,15 @@
 import contextlib
 import functools
 import pathlib
+import re
+from random import Random
 from typing import Any, Iterator
 
 import pydantic
 import pytest
 from test_helpers.utils import skip_if_no_openai
 
-from inspect_ai import score
+from inspect_ai import Task, eval, score
 from inspect_ai._eval.score import (
     ScoreAction,
     _get_updated_events,
@@ -15,7 +17,7 @@ from inspect_ai._eval.score import (
     resolve_scorers,
     score_async,
 )
-from inspect_ai.dataset import Sample
+from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.event._event import Event
 from inspect_ai.event._input import InputEvent
 from inspect_ai.event._model import ModelEvent
@@ -33,10 +35,11 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy
+from inspect_ai.scorer import accuracy, choice
 from inspect_ai.scorer._metric import SampleScore, Score
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
+from inspect_ai.solver import multiple_choice
 from inspect_ai.solver._task_state import TaskState
 from inspect_ai.util._span import span
 
@@ -917,6 +920,119 @@ async def test_score_restores_sample_timelines() -> None:
         action="append",
     )
     assert seen == ["target"]
+
+
+# --- multiple_choice() logs scored after the eval -------------------------------
+
+# question, choices, target, reply: the choice texts the mock model picks (so
+# the letters follow any shuffle), or a literal completion
+MC_SAMPLES: list[tuple[str, list[str], str | list[str], list[str] | str]] = [
+    ("Capital of France?", ["Paris", "Rome", "Oslo"], "A", ["Paris"]),
+    ("Even numbers?", ["2", "3", "4", "5"], ["A", "C"], ["2", "4"]),
+    ("2 + 2?", ["3", "4", "5"], "B", ["5"]),
+    ("Color of the sky?", ["Blue", "Red", "Green"], "A", "I am not sure."),
+    ("Largest planet?", ["Mars", "Venus", "Jupiter"], "C", ""),
+]
+
+
+def _mc_eval(
+    log_dir: pathlib.Path, multiple_correct: bool, shuffle: str, score_now: bool
+) -> EvalLog:
+    from inspect_ai.model._model import get_model
+
+    replies = {question: reply for question, _, _, reply in MC_SAMPLES}
+
+    def reply(input: list[Any], *args: Any) -> ModelOutput:
+        prompt = input[-1].text
+        picked = next(r for q, r in replies.items() if q in prompt)
+        if isinstance(picked, str):
+            return ModelOutput.from_content("mockllm/model", picked)
+        letters = {v: k for k, v in re.findall(r"^([A-Z])\) (.*)$", prompt, re.M)}
+        answer = ", ".join(sorted(letters[value] for value in picked))
+        return ModelOutput.from_content("mockllm/model", f"ANSWER: {answer}")
+
+    dataset = MemoryDataset(
+        [
+            Sample(id=i, input=question, choices=choices, target=target)
+            for i, (question, choices, target, _) in enumerate(MC_SAMPLES, 1)
+        ]
+    )
+    if shuffle == "dataset":
+        dataset.shuffle_choices(seed=7)
+    solver = multiple_choice(
+        multiple_correct=multiple_correct,
+        shuffle=Random(3) if shuffle == "solver" else False,
+    )
+    task = Task(dataset=dataset, solver=solver, scorer=choice())
+    log = eval(
+        task,
+        model=get_model("mockllm/model", custom_outputs=reply),
+        score=score_now,
+        log_dir=str(log_dir),
+    )[0]
+    return read_eval_log(log.location)
+
+
+def _mc_scores(log: EvalLog) -> list[tuple[Any, ...]]:
+    assert log.samples is not None
+    scores = [sample.scores["choice"] for sample in log.samples if sample.scores]
+    assert len(scores) == len(MC_SAMPLES)
+    return [(s.value, s.answer, s.reason, s.explanation) for s in scores]
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize("shuffle", ["none", "solver", "dataset"])
+def test_score_multiple_choice_log_matches_live_scores(
+    tmp_path: pathlib.Path, multiple_correct: bool, shuffle: str
+) -> None:
+    live = _mc_eval(tmp_path, multiple_correct, shuffle, score_now=True)
+    unscored = _mc_eval(tmp_path, multiple_correct, shuffle, score_now=False)
+
+    assert live.results is not None
+    live_metrics = live.results.scores[0].metrics.copy()
+    live_scores = _mc_scores(live)
+    assert [(value, reason) for value, _, reason, _ in live_scores] == [
+        ("C", None),
+        ("C", None) if multiple_correct else ("I", "invalid_response_format"),
+        ("I", None),
+        ("I", "invalid_response_format"),
+        ("N", "no_response"),
+    ]
+
+    for rescored in [
+        score(unscored, scorers=[choice()]),
+        score(live, scorers=[choice()], action="overwrite"),
+    ]:
+        assert rescored.results is not None
+        assert rescored.results.scores[0].metrics == live_metrics
+        rescored_scores = _mc_scores(rescored)
+        if shuffle == "solver":
+            # the log has the prompt and completion rewritten to the sample's
+            # choice order, not the shuffled order the live explanation shows
+            assert [s[:3] for s in rescored_scores] == [s[:3] for s in live_scores]
+        else:
+            assert rescored_scores == live_scores
+
+
+def test_score_multiple_choice_log_without_recorded_selection(
+    tmp_path: pathlib.Path,
+) -> None:
+    # logs written before the solver recorded its selection still load and
+    # score as before: choices without marks read as no selection
+    log = _mc_eval(tmp_path, multiple_correct=False, shuffle="none", score_now=False)
+    assert log.samples is not None
+    for sample in log.samples:
+        sample.store.pop("multiple_choice:selected", None)
+
+    rescored = score(log, scorers=[choice()])
+
+    assert [(value, reason) for value, _, reason, _ in _mc_scores(rescored)] == [
+        ("I", "invalid_response_format"),
+        ("I", "invalid_response_format"),
+        ("I", "invalid_response_format"),
+        ("I", "invalid_response_format"),
+        ("N", "no_response"),
+    ]
 
 
 def test_scorer_from_spec_resolves_registered_scanner() -> None:

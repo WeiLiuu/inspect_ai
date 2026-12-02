@@ -4,11 +4,13 @@ import pytest
 import rich
 from test_helpers.utils import skip_if_no_openai
 
+from inspect_ai import Task, eval_async
 from inspect_ai._cli import score as score_cli
 from inspect_ai._cli.score import print_results, score
 from inspect_ai._display import display
 from inspect_ai._display.core.results import sample_coverage_messages
 from inspect_ai._eval.score import ScoreAction
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, read_eval_log_async, write_eval_log_async
 from inspect_ai.log._edit import (
     MetadataEdit,
@@ -26,6 +28,9 @@ from inspect_ai.log._log import (
     EvalStats,
 )
 from inspect_ai.log._recorders import Recorder, create_recorder_for_location
+from inspect_ai.model import ModelOutput, get_model
+from inspect_ai.scorer import choice
+from inspect_ai.solver import multiple_choice
 from inspect_ai.util._early_stopping import EarlyStop, EarlyStoppingSummary
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
@@ -352,6 +357,52 @@ async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
     finally:
         # score() does not discard the write recorder when scoring fails
         await recorders[-1].log_discard(log.eval, keep_destination=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
+async def test_score_multiple_choice_log_with_the_task_scorer(
+    tmp_path: pathlib.Path, stream: bool
+) -> None:
+    # `inspect score` on a log from `inspect eval --no-score`, using the task's
+    # own choice() scorer
+    task = Task(
+        dataset=[
+            Sample(
+                id=1, input="Capital of France?", choices=["Paris", "Rome"], target="A"
+            ),
+            Sample(id=2, input="2 + 2?", choices=["3", "4"], target="B"),
+        ],
+        solver=multiple_choice(),
+        scorer=choice(),
+    )
+    outputs = [ModelOutput.from_content("mockllm/model", "ANSWER: A") for _ in range(2)]
+    model = get_model("mockllm/model", custom_outputs=outputs)
+    log = (await eval_async(task, model=model, score=False, log_dir=str(tmp_path)))[0]
+    output_file = tmp_path / "scored.eval"
+
+    await score(
+        log_dir="",
+        log_file=log.location,
+        action=None,
+        log_level=None,
+        output_file=str(output_file),
+        overwrite=True,
+        scorer=None,
+        s=None,
+        metric=None,
+        stream=stream,
+    )
+
+    scored = await read_eval_log_async(output_file)
+    assert scored.results is not None
+    assert scored.results.scores[0].metrics["accuracy"].value == 0.5
+    assert scored.samples is not None
+    scores = {s.id: s.scores["choice"] for s in scored.samples if s.scores}
+    assert [(scores[i].value, scores[i].answer) for i in (1, 2)] == [
+        ("C", "A"),
+        ("I", "A"),
+    ]
 
 
 def early_stops(count: int) -> EarlyStoppingSummary:

@@ -359,6 +359,66 @@ async def test_score_marked_choice_with_empty_completion_keeps_answer(
     assert result.answer == "B"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("selected", "target", "expected"),
+    [
+        (["B"], "B", CORRECT),
+        (["A"], "B", INCORRECT),
+        (["A", "C"], ["A", "C"], CORRECT),
+        (["A"], ["A", "C"], INCORRECT),
+    ],
+)
+async def test_score_unmarked_choices_use_recorded_selection(
+    selected: list[str], target: str | list[str], expected: str
+):
+    # a state rebuilt from a log has unmarked choices; the multiple_choice
+    # solver's selection comes from the sample store
+    scorer = choice()
+    completion = f"ANSWER: {', '.join(selected)}"
+    state = simple_task_state(
+        model_output=completion, choices=["choice 1", "choice 2", "choice 3"]
+    )
+    state.store.set("multiple_choice:selected", selected)
+
+    result = await scorer(state, Target(target))
+
+    assert result is not None
+    assert result.text == expected
+    assert result.answer == ", ".join(selected)
+    assert result.reason is None
+    assert result.explanation == completion
+    assert [c.correct for c in state.choices] == [None, None, None]
+
+
+@pytest.mark.anyio
+async def test_score_marked_choices_ignore_recorded_selection():
+    scorer = choice()
+    state = simple_task_state(
+        model_output="ANSWER: A", choices=["choice 1", "choice 2"]
+    )
+    state.choices.mark_choice(0, True)
+    state.choices.mark_choice(1, False)
+    state.store.set("multiple_choice:selected", ["B"])
+
+    result = await scorer(state, Target("A"))
+
+    assert result.text == CORRECT
+    assert result.answer == "A"
+
+
+@pytest.mark.anyio
+async def test_score_recorded_selection_beyond_choices_raises():
+    scorer = choice()
+    state = simple_task_state(
+        model_output="ANSWER: C", choices=["choice 1", "choice 2"]
+    )
+    state.store.set("multiple_choice:selected", ["C"])
+
+    with pytest.raises(ValueError, match="beyond the sample's 2 choices"):
+        await scorer(state, Target("A"))
+
+
 def test_target_sequences():
     t_str = Target("A")
     assert len(t_str) == 1

@@ -775,3 +775,35 @@ async def test_model_answer_zero_scores_incorrect() -> None:
     scorer = choice()
     result = await scorer(new_state, Target("A"))
     assert result is not None and result.value == INCORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("multiple_correct", "shuffle", "completion", "expected"),
+    [
+        (False, False, "ANSWER: B", ["B"]),
+        (True, False, "ANSWER: C, A", ["A", "C"]),
+        # Random(4) presents A) choice 3, B) choice 2, C) choice 1
+        (False, True, "ANSWER: A", ["C"]),
+        (True, True, "ANSWER: A, B", ["B", "C"]),
+        (False, False, "I don't know", None),
+    ],
+)
+async def test_selection_is_recorded_in_store(
+    multiple_correct: bool, shuffle: bool, completion: str, expected: list[str] | None
+) -> None:
+    # the log keeps choices as text only, so the selection is recorded in the
+    # sample store (in the sample's choice order) for scoring the log later
+    solver = multiple_choice(
+        multiple_correct=multiple_correct, shuffle=Random(4) if shuffle else False
+    )
+    state = simple_task_state(
+        choices=["choice 1", "choice 2", "choice 3"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+
+    new_state = await solver(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+
+    assert new_state.store.get("multiple_choice:selected") == expected

@@ -1,9 +1,10 @@
 from inspect_ai._util.answer import answer_character, answer_index
 from inspect_ai.solver._multiple_choice import (
+    SELECTED_CHOICES,
     answer_options,
     unshuffle_choices,
 )
-from inspect_ai.solver._task_state import Choices, TaskState
+from inspect_ai.solver._task_state import Choice, Choices, TaskState
 
 from ._common import no_response
 from ._metric import CORRECT, INCORRECT, NOANSWER, Score
@@ -14,6 +15,36 @@ from ._target import Target
 
 def _choices_are_shuffled(choices: Choices) -> bool:
     return any(i != choice.original_position for i, choice in enumerate(choices))
+
+
+def _marked_choices(state: TaskState) -> Choices:
+    """The state's choices, with the solver's recorded selection if none is marked.
+
+    A `TaskState` rebuilt from a log (`inspect score`, `score()`) has no marks,
+    since the log keeps choices as text only. The `multiple_choice` solver
+    records its selection in the sample store for this case.
+    """
+    choices = state.choices
+    selected = state.store.get(SELECTED_CHOICES)
+    if selected is None or any(choice.correct is not None for choice in choices):
+        return choices
+
+    positions = {answer_index(letter) for letter in selected}
+    if any(position >= len(choices) for position in positions):
+        raise ValueError(
+            f"The selection recorded in the sample store ({', '.join(selected)}) "
+            f"references answer(s) beyond the sample's {len(choices)} choices"
+        )
+    return Choices(
+        [
+            Choice(
+                value=choice.value,
+                correct=choice.original_position in positions,
+                original_position=choice.original_position,
+            )
+            for choice in choices
+        ]
+    )
 
 
 def _score_target(target: Target, choices: Choices) -> tuple[list[int], list[str]]:
@@ -75,13 +106,16 @@ def choice() -> Scorer:
     The target for the dataset will then have a letter corresponding to the
     correct answer, e.g. the `Target` would be `"A"` for the above question. If
     multiple choices are correct, the `Target` can be an array of these letters.
+
+    Scoring a log after the eval (`inspect score`, `score()`) uses the
+    selection that the `multiple_choice` solver records in the sample store.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
-        choices = state.choices
-
-        if not choices:
+        if not state.choices:
             raise ValueError("The choice scorer requires samples with choices")
+
+        choices = _marked_choices(state)
 
         if _choices_are_shuffled(choices):
             explanation = _shuffled_explanation(choices)
